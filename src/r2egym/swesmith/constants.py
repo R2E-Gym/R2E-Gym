@@ -68,31 +68,105 @@ DEFAULT_SPECS = {
 }
 
 CMAKE_VERSIONS = ["3.15.7", "3.16.9", "3.17.5", "3.19.7", "3.23.5", "3.27.9"]
+
+# Kitware published no aarch64 Linux binaries before 3.19, so these three have no arm64
+# asset. Skipped on aarch64 rather than built from source: conan only needs a spread of
+# cmakes to pick between, and update-alternatives takes the highest one that installed.
+CMAKE_NO_AARCH64 = ("3.15.7", "3.16.9", "3.17.5")
+
+# 3.20 renamed the release assets from cmake-{v}-Linux-{arch} to cmake-{v}-linux-{arch},
+# and the directory inside the tarball follows suit. The x86-64 strings are left as they
+# were, so an x86-64 image builds unchanged.
+_CMAKE_RENAMED = ("3.23.5", "3.27.9")
+
+
+def _arch_case(x86_64: str, aarch64: str) -> str:
+    """One command that runs a different thing per architecture.
+
+    The branch is taken from uname -m inside the build rather than from the builder's
+    platform.machine(), so it stays correct when the image is cross-built for another
+    platform. Each command has to be self-contained because a shell variable set in one
+    entry of an install list does not survive into the next.
+    """
+    return (
+        'case "$(uname -m)" in '
+        f"x86_64) {x86_64} ;; "
+        f"aarch64|arm64) {aarch64} ;; "
+        '*) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;; '
+        "esac"
+    )
+
+
+def _cmake_skip(v: str) -> str:
+    return f"echo 'cmake {v}: no aarch64 build published upstream, skipping' >&2"
+
+
+def _cmake_tarball(v: str, arch: str) -> str:
+    linux = "linux" if v in _CMAKE_RENAMED and arch != "x86_64" else "Linux"
+    return f"cmake-{v}-{linux}-{arch}.tar.gz"
+
+
+def _cmake_dir(v: str, arch: str) -> str:
+    linux = "linux" if v in _CMAKE_RENAMED else "Linux"
+    return f"cmake-{v}-{linux}-{arch}"
+
+
+def _cmake_fetch(v: str, arch: str) -> str:
+    url = f"https://github.com/Kitware/CMake/releases/download/v{v}/{_cmake_tarball(v, arch)}"
+    return f"wget {url}"
+
+
+def _cmake_unpack(v: str, arch: str) -> str:
+    return (
+        f"tar -xvzf {_cmake_tarball(v, arch)} && "
+        f"mv {_cmake_dir(v, arch)} /usr/share/cmake-{v}"
+    )
+
+
 INSTALL_CMAKE = (
     [
-        f"wget https://github.com/Kitware/CMake/releases/download/v{v}/cmake-{v}-Linux-x86_64.tar.gz"
+        _arch_case(
+            _cmake_fetch(v, "x86_64"),
+            _cmake_skip(v) if v in CMAKE_NO_AARCH64 else _cmake_fetch(v, "aarch64"),
+        )
         for v in CMAKE_VERSIONS
     ]
     + [
-        f"tar -xvzf cmake-{v}-Linux-x86_64.tar.gz && mv cmake-{v}-Linux-x86_64 /usr/share/cmake-{v}"
-        if v not in ["3.23.5", "3.27.9"]
-        else f"tar -xvzf cmake-{v}-Linux-x86_64.tar.gz && mv cmake-{v}-linux-x86_64 /usr/share/cmake-{v}"
+        _arch_case(
+            _cmake_unpack(v, "x86_64"),
+            _cmake_skip(v) if v in CMAKE_NO_AARCH64 else _cmake_unpack(v, "aarch64"),
+        )
         for v in CMAKE_VERSIONS
     ]
     + [
-        f"update-alternatives --install /usr/bin/cmake cmake /usr/share/cmake-{v}/bin/cmake {(idx + 1) * 10}"
+        # Registering an alternative that was never installed leaves a dangling
+        # /usr/bin/cmake, so the skipped versions are skipped here too.
+        _arch_case(register, _cmake_skip(v) if v in CMAKE_NO_AARCH64 else register)
         for idx, v in enumerate(CMAKE_VERSIONS)
+        for register in [
+            f"update-alternatives --install /usr/bin/cmake cmake /usr/share/cmake-{v}/bin/cmake {(idx + 1) * 10}"
+        ]
     ]
 )
 
+# Bazel names its arm64 binary linux-arm64, and publishes one for all three pinned
+# versions, so unlike cmake there is nothing to leave out here.
 INSTALL_BAZEL = [
     cmd
     for v in ["6.5.0", "7.4.1", "8.0.0"]
     for cmd in [
         f"mkdir -p /usr/share/bazel-{v}/bin",
-        f"wget https://github.com/bazelbuild/bazel/releases/download/{v}/bazel-{v}-linux-x86_64",
-        f"chmod +x bazel-{v}-linux-x86_64",
-        f"mv bazel-{v}-linux-x86_64 /usr/share/bazel-{v}/bin/bazel",
+        _arch_case(
+            f"wget https://github.com/bazelbuild/bazel/releases/download/{v}/bazel-{v}-linux-x86_64",
+            f"wget https://github.com/bazelbuild/bazel/releases/download/{v}/bazel-{v}-linux-arm64",
+        ),
+        _arch_case(
+            f"chmod +x bazel-{v}-linux-x86_64", f"chmod +x bazel-{v}-linux-arm64"
+        ),
+        _arch_case(
+            f"mv bazel-{v}-linux-x86_64 /usr/share/bazel-{v}/bin/bazel",
+            f"mv bazel-{v}-linux-arm64 /usr/share/bazel-{v}/bin/bazel",
+        ),
     ]
 ]
 
