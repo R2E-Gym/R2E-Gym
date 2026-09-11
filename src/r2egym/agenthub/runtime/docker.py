@@ -1,5 +1,6 @@
 import os, sys
 import json
+import platform
 from time import sleep
 import time
 import uuid
@@ -45,6 +46,25 @@ from kubernetes.stream import stream
 
 DEFAULT_NAMESPACE = "default"
 DOCKER_PATH = "/root/.venv/bin:/root/.local/bin:/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+# Docker names some architectures differently from platform.machine().
+ARCH_ALIASES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+
+# A foreign-architecture image does run under emulation, but roughly 27x slower on the very
+# test suites the reward functions execute -- against reward_timeout=300 and step_timeout=90.
+# Every timeout that causes is scored 0.0, which is indistinguishable from a wrong patch. So
+# a mismatch is refused by default and has to be opted into.
+EMULATION_ENV_VAR = "R2E_ALLOW_EMULATION"
+
+
+class ContainerStartError(RuntimeError):
+    """The container could not be started, so nothing can be executed inside it."""
+
+
+def host_docker_arch() -> str:
+    """This machine's architecture, in Docker's spelling."""
+    machine = platform.machine().lower()
+    return ARCH_ALIASES.get(machine, machine)
 
 from swebench.harness.constants import (
     APPLY_PATCH_FAIL,
@@ -347,12 +367,53 @@ class DockerRuntime(ExecutionEnvironment):
                 self.logger.error(f"Failed to check pod status after watch error: {status_error}")
                 raise RuntimeError(f"Failed to verify pod status: {status_error}")
 
+    def _check_image_arch(self, docker_image: str):
+        """Refuse a foreign-architecture image unless emulation was asked for.
+
+        The images this gym pulls are single-platform manifests, which carry no platform
+        list for Docker to check -- so an amd64 image pulls onto an arm64 host without
+        complaint and runs under QEMU, announced only by a daemon-side warning nothing
+        surfaces. One inspect call is what makes that visible.
+        """
+        if os.environ.get(EMULATION_ENV_VAR) == "1":
+            return
+        host_arch = host_docker_arch()
+        try:
+            image = self.client.images.get(docker_image)
+        except docker.errors.ImageNotFound:
+            # containers.run would pull it implicitly; pull it here instead so there is
+            # something to inspect before anything starts.
+            try:
+                image = self.client.images.pull(docker_image)
+            except Exception as e:
+                raise ContainerStartError(
+                    f"Could not obtain image {docker_image}: {e!r}"
+                ) from e
+            if isinstance(image, list):
+                image = image[0]
+        except Exception as e:
+            self.logger.warning(
+                "Could not inspect %s for architecture, continuing: %r", docker_image, e
+            )
+            return
+
+        image_arch = ARCH_ALIASES.get(str(image.attrs.get("Architecture", "")).lower())
+        if image_arch and image_arch != host_arch:
+            raise ContainerStartError(
+                f"Image {docker_image} is {image_arch} but this host is {host_arch}. "
+                f"Running it would emulate, which is roughly 27x slower on the reward test "
+                f"suite -- and every timeout that causes is scored as reward 0.0, "
+                f"indistinguishable from a wrong patch. Set {EMULATION_ENV_VAR}=1 to run "
+                f"it anyway."
+            )
+
     def start_container(
         self, docker_image: str, command: str, ctr_name: str, **docker_kwargs
     ):
         # Start or reuse a container
         try:
             if self.backend == "docker":
+                self._check_image_arch(docker_image)
                 containers = self.client.containers.list(
                     all=True, filters={"name": ctr_name}
                 )
@@ -375,10 +436,22 @@ class DockerRuntime(ExecutionEnvironment):
                 self._start_kubernetes_pod(
                     docker_image, command, ctr_name, **docker_kwargs
                 )
-        except Exception as e:
-            print("Container start error:", repr(e))
+        except ContainerStartError:
             self.stop_container()
-            return
+            raise
+        except Exception as e:
+            # Returning here left self.container as None and execution carried on into
+            # setup_env(), which died much later with an opaque AttributeError on NoneType.
+            self.logger.error("Container start error: %r", e)
+            self.stop_container()
+            raise ContainerStartError(
+                f"Failed to start container {ctr_name} from {docker_image}: {e!r}"
+            ) from e
+
+        if self.container is None:
+            raise ContainerStartError(
+                f"Container {ctr_name} from {docker_image} reported no error but did not start"
+            )
 
     def _stop_kubernetes_pod(self):
         try:
