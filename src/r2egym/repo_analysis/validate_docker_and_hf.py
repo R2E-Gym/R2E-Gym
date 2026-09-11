@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from r2e.paths import REPOS_DIR
 import r2egym.repo_analysis.issues as issues
 from r2egym.logging import setup_logging, Logger, INFO
-from r2egym.agenthub.runtime.docker import DockerRuntime
+from r2egym.agenthub.runtime.docker import DockerRuntime, RewardUnavailable
 from r2egym.commit_models.diff_classes import ParsedCommit
 from r2egym.repo_analysis.build_syn_issue import get_prompt
 from docker_bash_utils.docker_list_tags import fetch_docker_tags
@@ -250,7 +250,15 @@ def file_relevance_filter(
         runtime.apply_patch(modified_patch)
 
         # Run tests
-        success_after = runtime._calculate_reward()
+        try:
+            success_after = runtime._calculate_reward()
+        except RewardUnavailable as e:
+            # A reward of 0.0 here would be read as "tests failed, so this file matters".
+            # No verdict means no classification: skip the file and say why, rather than
+            # letting a timed-out container decide which files are relevant.
+            issue_logger.error(f"Cannot classify {file_path}, tests gave no verdict: {e}")
+            runtime.close()
+            continue
 
         if success_after == 0.0:
             # Tests failed; the excluded file is relevant

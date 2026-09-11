@@ -231,6 +231,11 @@ class RepoEnv(gym.Env):
     def compute_reward(self, timeout: int = None) -> float:
         """
         Compute the reward for the current state.
+
+        Raises RewardUnavailable (from r2egym.agenthub.runtime.docker) if the tests never
+        produced a verdict -- a timed-out or failed container. That is deliberately not
+        caught here: 0.0 would be a claim the tests disagreed with the patch, which is not
+        what happened, and the caller is the only one who can decide to drop the sample.
         """
         if not timeout:
             timeout = self.reward_timeout

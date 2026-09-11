@@ -12,7 +12,7 @@ import concurrent.futures
 import threading
 import docker
 
-from r2egym.agenthub.runtime.docker import DockerRuntime
+from r2egym.agenthub.runtime.docker import DockerRuntime, RewardUnavailable
 from r2egym.agenthub.environment.env import EnvArgs, RepoEnv
 from r2egym.agenthub.agent.agent import AgentArgs, Agent
 
@@ -277,7 +277,19 @@ def runagent(
 
     # also get the gt outputs
     reward_calc_time = time.time()
-    reward, test_output = env.runtime._calculate_reward(get_test_output=True, timeout=max_reward_calc_time)
+    try:
+        reward, test_output = env.runtime._calculate_reward(
+            get_test_output=True, timeout=max_reward_calc_time
+        )
+    except RewardUnavailable as e:
+        # The tests never returned a verdict, so there is no reward to record. Leaving
+        # trajectory.reward as None keeps the sample out of the numbers instead of feeding
+        # in a 0 that reads as "the model got it wrong".
+        logger.error(
+            f"Reward unavailable for Docker image {ds['docker_image']}: {e}"
+        )
+        env.close()
+        return None
     reward_calc_time = time.time() - reward_calc_time
     # Close the environment and runtime
     env.close()
