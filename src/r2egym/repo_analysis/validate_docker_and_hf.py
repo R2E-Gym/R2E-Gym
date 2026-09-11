@@ -6,6 +6,7 @@ import random
 import traceback
 import subprocess
 from threading import Semaphore
+from typing import Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
@@ -441,7 +442,11 @@ def validate_docker_and_get_row(arg):
 
 
 def pull_image_with_retries(
-    client: docker.DockerClient, image: str, retries: int = 3, delay: int = 5
+    client: docker.DockerClient,
+    image: str,
+    retries: int = 3,
+    delay: int = 5,
+    platform: Optional[str] = None,
 ):
     """
     Attempt to pull a Docker image with retries.
@@ -451,6 +456,9 @@ def pull_image_with_retries(
         image (str): Docker image name with tag.
         retries (int): Number of retry attempts.
         delay (int): Delay between retries in seconds.
+        platform (str): Docker platform to pull, e.g. "linux/arm64". These images are
+            single-platform manifests, so without this the daemon has no variant to
+            choose from and an amd64 image lands on an arm64 host silently.
 
     Returns:
         tuple: (image, success_flag, error_message)
@@ -467,7 +475,7 @@ def pull_image_with_retries(
         try:
             repo, tag = image.split(":") if ":" in image else (image, "latest")
             issue_logger.info(f"Attempting to pull image: {image} (Attempt {attempt})")
-            client.images.pull(repository=repo, tag=tag)
+            client.images.pull(repository=repo, tag=tag, platform=platform)
             issue_logger.info(f"Successfully pulled image: {image}")
             return (image, True, None)
         except docker.errors.APIError as e:
@@ -486,7 +494,7 @@ def pull_image_with_retries(
 
 
 def pre_pull_docker_images(
-    image_list, max_workers=40, retries=5, delay=5, pull_timeout=300
+    image_list, max_workers=40, retries=5, delay=5, pull_timeout=300, platform=None
 ):
     """
     Pre-pull Docker images using multithreading with retries and progress monitoring.
@@ -508,7 +516,9 @@ def pre_pull_docker_images(
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         future_to_image = {
-            executor.submit(pull_image_with_retries, client, img, retries, delay): img
+            executor.submit(
+                pull_image_with_retries, client, img, retries, delay, platform
+            ): img
             for img in image_list
         }
 

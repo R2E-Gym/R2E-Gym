@@ -1,6 +1,7 @@
 import os, sys
 import json
 import platform
+from typing import Optional
 from time import sleep
 import time
 import uuid
@@ -56,6 +57,12 @@ ARCH_ALIASES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64"
 # a mismatch is refused by default and has to be opted into.
 EMULATION_ENV_VAR = "R2E_ALLOW_EMULATION"
 
+# swesmith instances carry a bare image_name in the dataset, and the image itself lives in a
+# personal Docker Hub account. That account holds amd64 images only, so an arm64 image set has
+# to be addressable somewhere else -- hence these are overridable rather than literals.
+SWESMITH_NAMESPACE = os.environ.get("R2E_SWESMITH_NAMESPACE", "jyangballin")
+SWESMITH_TAG = os.environ.get("R2E_SWESMITH_TAG", "latest")
+
 
 class ContainerStartError(RuntimeError):
     """The container could not be started, so nothing can be executed inside it."""
@@ -65,6 +72,46 @@ def host_docker_arch() -> str:
     """This machine's architecture, in Docker's spelling."""
     machine = platform.machine().lower()
     return ARCH_ALIASES.get(machine, machine)
+
+
+def resolve_docker_image(ds: dict, docker_image: Optional[str] = None):
+    """Which image an instance runs, and which flavour of instance it is.
+
+    Returns (docker_image, swebench_verified, swesmith). Lifted out of DockerRuntime's
+    constructor so it can be exercised without starting a container.
+    """
+    if "docker_image" in ds:
+        ds_image = ds["docker_image"]
+    elif "image_name" in ds:
+        ds_image = ds["image_name"]
+    else:
+        raise ValueError(f"No docker image found in ds: {ds}")
+
+    image = docker_image or ds_image
+    # Which flavour of instance this is gets decided by substring match, so look at the
+    # dataset's own image name as well as any override: renaming an image to publish it
+    # under a different account (an arm64 set, say) must not change the flavour.
+    flavour_hint = f"{ds_image} {image}"
+    swesmith = "swesmith" in flavour_hint
+    swebench_verified = "swebench" in flavour_hint and not swesmith
+    if swesmith and not docker_image:
+        # Only derive the image from the dataset when the caller named none. An explicit
+        # docker_image used to be discarded here, so a caller pointing at an arm64 image
+        # set silently got the amd64 one back.
+        image = f"{SWESMITH_NAMESPACE}/{ds['image_name'].replace('__', '_1776_')}:{SWESMITH_TAG}"
+    return image, swebench_verified, swesmith
+
+
+def platform_to_arch(platform_str: Optional[str]) -> Optional[str]:
+    """The architecture named by a Docker platform string, e.g. linux/arm64/v8 -> arm64."""
+    if not platform_str:
+        return None
+    parts = [p for p in str(platform_str).split("/") if p]
+    for part in parts:
+        arch = ARCH_ALIASES.get(part.lower())
+        if arch:
+            return arch
+    return None
 
 from swebench.harness.constants import (
     APPLY_PATCH_FAIL,
@@ -117,21 +164,10 @@ class DockerRuntime(ExecutionEnvironment):
         # swebench specific setup
         self.ds = ds
         self.backend = backend
-        ds_image = None
-        if "docker_image" in self.ds:
-            ds_image = self.ds["docker_image"]
-        elif "image_name" in self.ds:
-            ds_image = self.ds["image_name"]
-        else:
-            raise ValueError(f"No docker image found in ds: {self.ds}")
-        self.docker_image = ds_image if not docker_image else docker_image
-        self.swebench_verified = "swebench" in self.docker_image
-        self.swesmith = "swesmith" in self.docker_image
-        if self.swesmith:
-            image_name = self.ds['image_name'].replace('__', '_1776_')
-            self.swebench_verified = False
-            self.docker_image = f'jyangballin/{image_name}:latest'
-        
+        self.docker_image, self.swebench_verified, self.swesmith = resolve_docker_image(
+            self.ds, docker_image
+        )
+
         if self.swebench_verified:
             # also create a test spec for swebench verified dockers (useful for grading)
             self.test_spec = make_test_spec(self.ds)
@@ -235,6 +271,16 @@ class DockerRuntime(ExecutionEnvironment):
                                            when checking existence).
             RuntimeError: If the pod fails to reach the 'Running' state after creation.
         """
+        if docker_kwargs.get("platform"):
+            # A pod's architecture comes from where the scheduler puts it, so a platform
+            # request has to become a nodeSelector, not a pull argument. Say so rather than
+            # dropping it: silently ignoring it is how a run ends up on the wrong arch.
+            self.logger.warning(
+                "platform=%s was requested but the kubernetes backend does not honour it; "
+                "constrain the arch with a nodeSelector on the pod instead.",
+                docker_kwargs["platform"],
+            )
+
         not_found_error = None
         try:
             # Check if the pod already exists
@@ -367,24 +413,31 @@ class DockerRuntime(ExecutionEnvironment):
                 self.logger.error(f"Failed to check pod status after watch error: {status_error}")
                 raise RuntimeError(f"Failed to verify pod status: {status_error}")
 
-    def _check_image_arch(self, docker_image: str):
+    def _check_image_arch(self, docker_image: str, platform: Optional[str] = None):
         """Refuse a foreign-architecture image unless emulation was asked for.
 
         The images this gym pulls are single-platform manifests, which carry no platform
         list for Docker to check -- so an amd64 image pulls onto an arm64 host without
         complaint and runs under QEMU, announced only by a daemon-side warning nothing
         surfaces. One inspect call is what makes that visible.
+
+        `platform` is the caller's requested Docker platform, if any. It decides which
+        variant gets pulled, and it is what the image is checked against: naming a
+        foreign platform explicitly *is* the opt-in to emulation, so it is honoured
+        rather than refused -- but the cost gets said out loud, because the reason to
+        refuse by default is that nothing else says it.
         """
         if os.environ.get(EMULATION_ENV_VAR) == "1":
             return
         host_arch = host_docker_arch()
+        want_arch = platform_to_arch(platform) or host_arch
         try:
             image = self.client.images.get(docker_image)
         except docker.errors.ImageNotFound:
             # containers.run would pull it implicitly; pull it here instead so there is
             # something to inspect before anything starts.
             try:
-                image = self.client.images.pull(docker_image)
+                image = self.client.images.pull(docker_image, platform=platform)
             except Exception as e:
                 raise ContainerStartError(
                     f"Could not obtain image {docker_image}: {e!r}"
@@ -398,9 +451,22 @@ class DockerRuntime(ExecutionEnvironment):
             return
 
         image_arch = ARCH_ALIASES.get(str(image.attrs.get("Architecture", "")).lower())
-        if image_arch and image_arch != host_arch:
+        if image_arch and image_arch == want_arch and want_arch != host_arch:
+            self.logger.warning(
+                "Running %s as %s on an %s host, so it will emulate: roughly 27x slower "
+                "on the reward test suite, and a timeout there is scored as reward 0.0. "
+                "This was asked for explicitly via platform=%s.",
+                docker_image, image_arch, host_arch, platform,
+            )
+            return
+        if image_arch and image_arch != want_arch:
+            wanted = (
+                f"platform {platform} was requested"
+                if want_arch != host_arch
+                else f"this host is {host_arch}"
+            )
             raise ContainerStartError(
-                f"Image {docker_image} is {image_arch} but this host is {host_arch}. "
+                f"Image {docker_image} is {image_arch} but {wanted}. "
                 f"Running it would emulate, which is roughly 27x slower on the reward test "
                 f"suite -- and every timeout that causes is scored as reward 0.0, "
                 f"indistinguishable from a wrong patch. Set {EMULATION_ENV_VAR}=1 to run "
@@ -413,7 +479,7 @@ class DockerRuntime(ExecutionEnvironment):
         # Start or reuse a container
         try:
             if self.backend == "docker":
-                self._check_image_arch(docker_image)
+                self._check_image_arch(docker_image, docker_kwargs.get("platform"))
                 containers = self.client.containers.list(
                     all=True, filters={"name": ctr_name}
                 )

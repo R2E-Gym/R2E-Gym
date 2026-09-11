@@ -55,12 +55,13 @@ def get_docker_images(repo_name) -> List[str]:
     return docker_image_list
 
 
-def prepull_docker_image(docker_image: str) -> bool:
+def prepull_docker_image(docker_image: str, platform: Optional[str] = None) -> bool:
     """
     Prepulls a single Docker image.
     
     Args:
         docker_image: The Docker image name to pull
+        platform: Docker platform to pull, e.g. "linux/arm64". None means the host's.
         
     Returns:
         True if successful, False otherwise
@@ -68,7 +69,9 @@ def prepull_docker_image(docker_image: str) -> bool:
     try:
         client = docker.from_env()
         logger.info(f"Pulling Docker image: {docker_image}")
-        client.images.pull(docker_image)
+        # Without an explicit platform, a single-platform amd64 image pulls onto an
+        # arm64 host without complaint and later runs emulated.
+        client.images.pull(docker_image, platform=platform)
         logger.info(f"Successfully pulled Docker image: {docker_image}")
         return True
     except Exception as e:
@@ -76,13 +79,18 @@ def prepull_docker_image(docker_image: str) -> bool:
         return False
 
 
-def prepull_docker_images(ds_selected: List[Dict], max_workers: Optional[int] = None) -> None:
+def prepull_docker_images(
+    ds_selected: List[Dict],
+    max_workers: Optional[int] = None,
+    platform: Optional[str] = None,
+) -> None:
     """
     Prepulls all Docker images in parallel before starting the main execution.
     
     Args:
         ds_selected: List of dataset entries containing docker_image keys
         max_workers: Maximum number of threads for parallel pulling
+        platform: Docker platform to pull, e.g. "linux/arm64". None means the host's.
     """
     # Extract unique Docker images
     docker_images = list(set([ds_entry["docker_image"] for ds_entry in ds_selected]))
@@ -92,7 +100,7 @@ def prepull_docker_images(ds_selected: List[Dict], max_workers: Optional[int] = 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         # Submit all pull tasks
         future_to_image = {
-            executor.submit(prepull_docker_image, docker_image): docker_image
+            executor.submit(prepull_docker_image, docker_image, platform): docker_image
             for docker_image in docker_images
         }
         
@@ -201,6 +209,7 @@ def runagent(
     max_iterations: int = 1,
     scaffold: str = "r2egym",
     max_tokens: int = 65536,
+    docker_platform: Optional[str] = None,
 ) -> Optional[str]:
     """
     Runs the editagent agent on a specified Docker image.
@@ -227,7 +236,7 @@ def runagent(
         exp_name = datetime.now().strftime("%Y%m%d_%H%M%S")
 
     # Initialize environment arguments
-    env_args = EnvArgs(ds=ds)
+    env_args = EnvArgs(ds=ds, platform=docker_platform)
 
     # Initialize the RepoEnv
     env = RepoEnv(env_args, logger=logger, backend=backend)
@@ -309,6 +318,7 @@ def runagent_multiple(
     scaffold: str = "r2egym",
     prepull_images: bool = False,
     max_tokens: int = 65536,
+    docker_platform: Optional[str] = None,
 ):
     """
     Runs the editagent agent on the first k Docker images.
@@ -321,6 +331,9 @@ def runagent_multiple(
         max_steps: Maximum steps for the agent run.
         max_workers: Maximum number of threads to use.
         prepull_images: Whether to prepull Docker images in parallel before starting execution.
+        docker_platform: Docker platform to select, e.g. "linux/arm64". None means the
+            host's own platform. Needed because these images are single-platform
+            manifests, so Docker cannot pick a variant on its own.
     """
     # Load the dataset
     ds = load_dataset(dataset, split=split)
@@ -393,7 +406,9 @@ def runagent_multiple(
     # Prepull all Docker images in parallel before starting main execution
     if ds_selected and prepull_images:
         logger.info("Prepulling Docker images before starting main execution...")
-        prepull_docker_images(ds_selected, max_workers=max_workers)
+        prepull_docker_images(
+            ds_selected, max_workers=max_workers, platform=docker_platform
+        )
         logger.info("Docker image prepull completed.")
 
     # with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -415,6 +430,7 @@ def runagent_multiple(
                 max_iterations=max_iterations,
                 scaffold=scaffold,
                 max_tokens=max_tokens,
+                docker_platform=docker_platform,
             ): ds_entry[
                 "docker_image"
             ]  # <-- store the docker_image from ds_entry here
