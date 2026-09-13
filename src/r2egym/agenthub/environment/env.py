@@ -23,6 +23,10 @@ class EnvArgs:
     ds: Dict
     repo_path: Optional[str] = None
     docker_image: Optional[str] = None
+    # Docker platform string, e.g. "linux/arm64". None means the host's own platform,
+    # which is what Docker does anyway. This exists because RepoEnv built DockerRuntime
+    # with no way to pass anything through, so no caller could select an image variant.
+    platform: Optional[str] = None
 
 
 class RepoEnv(gym.Env):
@@ -44,8 +48,13 @@ class RepoEnv(gym.Env):
             #logging.getLogger().setLevel(logging.CRITICAL)  # Disable root logger
             #logging.disable(logging.CRITICAL)  # Disable all logging
 
+        self.runtime_kwargs = {}
+        if args.platform:
+            self.runtime_kwargs["platform"] = args.platform
+
         self.runtime = DockerRuntime(
-            ds=args.ds, command=["/bin/bash", "-l"], logger=self.logger, backend=backend
+            ds=args.ds, command=["/bin/bash", "-l"], logger=self.logger, backend=backend,
+            **self.runtime_kwargs,
         )
 
         self.args = args
@@ -72,7 +81,8 @@ class RepoEnv(gym.Env):
         self.done = False
         # also just recreate env again with the same args
         self.runtime = DockerRuntime(
-            ds=self.args.ds, command=["/bin/bash", "-l"], logger=self.logger, backend=self.backend
+            ds=self.args.ds, command=["/bin/bash", "-l"], logger=self.logger,
+            backend=self.backend, **self.runtime_kwargs,
         )
         return self.observation  # self.get_observation()
 
@@ -221,6 +231,11 @@ class RepoEnv(gym.Env):
     def compute_reward(self, timeout: int = None) -> float:
         """
         Compute the reward for the current state.
+
+        Raises RewardUnavailable (from r2egym.agenthub.runtime.docker) if the tests never
+        produced a verdict -- a timed-out or failed container. That is deliberately not
+        caught here: 0.0 would be a claim the tests disagreed with the patch, which is not
+        what happened, and the caller is the only one who can decide to drop the sample.
         """
         if not timeout:
             timeout = self.reward_timeout

@@ -1,5 +1,7 @@
 import os, sys
 import json
+import platform
+from typing import Optional
 from time import sleep
 import time
 import uuid
@@ -45,6 +47,91 @@ from kubernetes.stream import stream
 
 DEFAULT_NAMESPACE = "default"
 DOCKER_PATH = "/root/.venv/bin:/root/.local/bin:/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+# Docker names some architectures differently from platform.machine().
+ARCH_ALIASES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+
+# A foreign-architecture image does run under emulation, but roughly 27x slower on the very
+# test suites the reward functions execute -- against reward_timeout=300 and step_timeout=90.
+# Every timeout that causes is scored 0.0, which is indistinguishable from a wrong patch. So
+# a mismatch is refused by default and has to be opted into.
+EMULATION_ENV_VAR = "R2E_ALLOW_EMULATION"
+
+# swesmith instances carry a bare image_name in the dataset, and the image itself lives in a
+# personal Docker Hub account. That account holds amd64 images only, so an arm64 image set has
+# to be addressable somewhere else -- hence these are overridable rather than literals.
+SWESMITH_NAMESPACE = os.environ.get("R2E_SWESMITH_NAMESPACE", "jyangballin")
+SWESMITH_TAG = os.environ.get("R2E_SWESMITH_TAG", "latest")
+
+
+# run() reports a timeout, or a docker-level exception, as this error string rather than
+# raising -- so it is the one unambiguous "the tests never ran" signal available.
+RUN_FAILED_CODE = "-1"
+
+
+class ContainerStartError(RuntimeError):
+    """The container could not be started, so nothing can be executed inside it."""
+
+
+class RewardUnavailable(RuntimeError):
+    """The tests produced no verdict, so there is no reward to report.
+
+    Distinct from reward 0.0, which means the tests ran and disagreed with the patch.
+    Here they never finished: the command timed out or the container failed. Emulating a
+    foreign-architecture image is the usual cause -- roughly 27x slower on these suites,
+    against a reward_timeout of 300s -- and folding that into 0.0 is what makes an
+    unrunnable image indistinguishable from a model that got the answer wrong.
+    """
+
+    def __init__(self, message: str, output: Optional[str] = None):
+        super().__init__(message)
+        self.output = output
+
+
+def host_docker_arch() -> str:
+    """This machine's architecture, in Docker's spelling."""
+    machine = platform.machine().lower()
+    return ARCH_ALIASES.get(machine, machine)
+
+
+def resolve_docker_image(ds: dict, docker_image: Optional[str] = None):
+    """Which image an instance runs, and which flavour of instance it is.
+
+    Returns (docker_image, swebench_verified, swesmith). Lifted out of DockerRuntime's
+    constructor so it can be exercised without starting a container.
+    """
+    if "docker_image" in ds:
+        ds_image = ds["docker_image"]
+    elif "image_name" in ds:
+        ds_image = ds["image_name"]
+    else:
+        raise ValueError(f"No docker image found in ds: {ds}")
+
+    image = docker_image or ds_image
+    # Which flavour of instance this is gets decided by substring match, so look at the
+    # dataset's own image name as well as any override: renaming an image to publish it
+    # under a different account (an arm64 set, say) must not change the flavour.
+    flavour_hint = f"{ds_image} {image}"
+    swesmith = "swesmith" in flavour_hint
+    swebench_verified = "swebench" in flavour_hint and not swesmith
+    if swesmith and not docker_image:
+        # Only derive the image from the dataset when the caller named none. An explicit
+        # docker_image used to be discarded here, so a caller pointing at an arm64 image
+        # set silently got the amd64 one back.
+        image = f"{SWESMITH_NAMESPACE}/{ds['image_name'].replace('__', '_1776_')}:{SWESMITH_TAG}"
+    return image, swebench_verified, swesmith
+
+
+def platform_to_arch(platform_str: Optional[str]) -> Optional[str]:
+    """The architecture named by a Docker platform string, e.g. linux/arm64/v8 -> arm64."""
+    if not platform_str:
+        return None
+    parts = [p for p in str(platform_str).split("/") if p]
+    for part in parts:
+        arch = ARCH_ALIASES.get(part.lower())
+        if arch:
+            return arch
+    return None
 
 from swebench.harness.constants import (
     APPLY_PATCH_FAIL,
@@ -97,21 +184,10 @@ class DockerRuntime(ExecutionEnvironment):
         # swebench specific setup
         self.ds = ds
         self.backend = backend
-        ds_image = None
-        if "docker_image" in self.ds:
-            ds_image = self.ds["docker_image"]
-        elif "image_name" in self.ds:
-            ds_image = self.ds["image_name"]
-        else:
-            raise ValueError(f"No docker image found in ds: {self.ds}")
-        self.docker_image = ds_image if not docker_image else docker_image
-        self.swebench_verified = "swebench" in self.docker_image
-        self.swesmith = "swesmith" in self.docker_image
-        if self.swesmith:
-            image_name = self.ds['image_name'].replace('__', '_1776_')
-            self.swebench_verified = False
-            self.docker_image = f'jyangballin/{image_name}:latest'
-        
+        self.docker_image, self.swebench_verified, self.swesmith = resolve_docker_image(
+            self.ds, docker_image
+        )
+
         if self.swebench_verified:
             # also create a test spec for swebench verified dockers (useful for grading)
             self.test_spec = make_test_spec(self.ds)
@@ -215,6 +291,16 @@ class DockerRuntime(ExecutionEnvironment):
                                            when checking existence).
             RuntimeError: If the pod fails to reach the 'Running' state after creation.
         """
+        if docker_kwargs.get("platform"):
+            # A pod's architecture comes from where the scheduler puts it, so a platform
+            # request has to become a nodeSelector, not a pull argument. Say so rather than
+            # dropping it: silently ignoring it is how a run ends up on the wrong arch.
+            self.logger.warning(
+                "platform=%s was requested but the kubernetes backend does not honour it; "
+                "constrain the arch with a nodeSelector on the pod instead.",
+                docker_kwargs["platform"],
+            )
+
         not_found_error = None
         try:
             # Check if the pod already exists
@@ -347,12 +433,73 @@ class DockerRuntime(ExecutionEnvironment):
                 self.logger.error(f"Failed to check pod status after watch error: {status_error}")
                 raise RuntimeError(f"Failed to verify pod status: {status_error}")
 
+    def _check_image_arch(self, docker_image: str, platform: Optional[str] = None):
+        """Refuse a foreign-architecture image unless emulation was asked for.
+
+        The images this gym pulls are single-platform manifests, which carry no platform
+        list for Docker to check -- so an amd64 image pulls onto an arm64 host without
+        complaint and runs under QEMU, announced only by a daemon-side warning nothing
+        surfaces. One inspect call is what makes that visible.
+
+        `platform` is the caller's requested Docker platform, if any. It decides which
+        variant gets pulled, and it is what the image is checked against: naming a
+        foreign platform explicitly *is* the opt-in to emulation, so it is honoured
+        rather than refused -- but the cost gets said out loud, because the reason to
+        refuse by default is that nothing else says it.
+        """
+        if os.environ.get(EMULATION_ENV_VAR) == "1":
+            return
+        host_arch = host_docker_arch()
+        want_arch = platform_to_arch(platform) or host_arch
+        try:
+            image = self.client.images.get(docker_image)
+        except docker.errors.ImageNotFound:
+            # containers.run would pull it implicitly; pull it here instead so there is
+            # something to inspect before anything starts.
+            try:
+                image = self.client.images.pull(docker_image, platform=platform)
+            except Exception as e:
+                raise ContainerStartError(
+                    f"Could not obtain image {docker_image}: {e!r}"
+                ) from e
+            if isinstance(image, list):
+                image = image[0]
+        except Exception as e:
+            self.logger.warning(
+                "Could not inspect %s for architecture, continuing: %r", docker_image, e
+            )
+            return
+
+        image_arch = ARCH_ALIASES.get(str(image.attrs.get("Architecture", "")).lower())
+        if image_arch and image_arch == want_arch and want_arch != host_arch:
+            self.logger.warning(
+                "Running %s as %s on an %s host, so it will emulate: roughly 27x slower "
+                "on the reward test suite, and a timeout there is scored as reward 0.0. "
+                "This was asked for explicitly via platform=%s.",
+                docker_image, image_arch, host_arch, platform,
+            )
+            return
+        if image_arch and image_arch != want_arch:
+            wanted = (
+                f"platform {platform} was requested"
+                if want_arch != host_arch
+                else f"this host is {host_arch}"
+            )
+            raise ContainerStartError(
+                f"Image {docker_image} is {image_arch} but {wanted}. "
+                f"Running it would emulate, which is roughly 27x slower on the reward test "
+                f"suite -- and every timeout that causes is scored as reward 0.0, "
+                f"indistinguishable from a wrong patch. Set {EMULATION_ENV_VAR}=1 to run "
+                f"it anyway."
+            )
+
     def start_container(
         self, docker_image: str, command: str, ctr_name: str, **docker_kwargs
     ):
         # Start or reuse a container
         try:
             if self.backend == "docker":
+                self._check_image_arch(docker_image, docker_kwargs.get("platform"))
                 containers = self.client.containers.list(
                     all=True, filters={"name": ctr_name}
                 )
@@ -375,10 +522,22 @@ class DockerRuntime(ExecutionEnvironment):
                 self._start_kubernetes_pod(
                     docker_image, command, ctr_name, **docker_kwargs
                 )
-        except Exception as e:
-            print("Container start error:", repr(e))
+        except ContainerStartError:
             self.stop_container()
-            return
+            raise
+        except Exception as e:
+            # Returning here left self.container as None and execution carried on into
+            # setup_env(), which died much later with an opaque AttributeError on NoneType.
+            self.logger.error("Container start error: %r", e)
+            self.stop_container()
+            raise ContainerStartError(
+                f"Failed to start container {ctr_name} from {docker_image}: {e!r}"
+            ) from e
+
+        if self.container is None:
+            raise ContainerStartError(
+                f"Container {ctr_name} from {docker_image} reported no error but did not start"
+            )
 
     def _stop_kubernetes_pod(self):
         try:
@@ -971,50 +1130,75 @@ class DockerRuntime(ExecutionEnvironment):
         else:
             return parse_log_fn(f"{self.repo_name}")(log_output)
     
+    def _require_test_verdict(self, output: str, error: str) -> None:
+        """Raise RewardUnavailable if the test command never delivered a verdict.
+
+        A non-zero exit code is normal -- that is what a failing test suite looks like -- so
+        only run()'s timeout/exception code counts. Everything else is a real verdict, even
+        an unhappy one.
+        """
+        if error != RUN_FAILED_CODE:
+            return
+        raise RewardUnavailable(
+            f"The test command did not complete, so this sample has no reward: "
+            f"{(output or '').strip()[:400]}",
+            output=output,
+        )
+
     def _calculate_reward_swesmith(self, get_test_output=False, timeout: int = 300) -> float:
         self.reset_swesmith_tests()
         output, error_msg = self.run("/run_tests.sh", timeout=timeout)
+        self._require_test_verdict(output, error_msg)
         parse = self.parse_logs(output)
-        
+
         fail2pass = [ ".".join(line.split("::")[1:]) for line in self.ds['FAIL_TO_PASS']]
         pass2pass = [ ".".join(line.split("::")[1:]) for line in self.ds['PASS_TO_PASS']]
         # @(Naman, Jas): Parse the output and return the reward. This implementation is a hack rn.
         if not parse:
-            return 0.0
-        
-        # Check fail2pass
-        for test_name in fail2pass:
-            if test_name not in parse:
-                # Check if test_name is substring of any key
-                matching_key = next((k for k in parse.keys() if test_name in k), None)
-                if matching_key is None:
-                    return 0.0
-                if parse[matching_key] != 'PASSED':
-                    return 0.0
-                test_name = matching_key
-            if parse[test_name] != 'PASSED':
-                return 0.0
-        
-        # Check pass2pass
-        for test_name in pass2pass:
-            if test_name not in parse:
-                # Check if test_name is substring of any key
-                matching_key = next((k for k in parse.keys() if test_name in k), None)
-                if matching_key is None:
-                    return 0.0
-                test_name = matching_key
-            if parse[test_name] != 'PASSED':
-                return 0.0
-        return 1.0
+            # The suite ran and reported nothing parseable -- a collection error from a bad
+            # patch looks like this, so it stays a 0 rather than becoming unavailable. Say so
+            # anyway, because it is also what a broken image looks like.
+            self.logger.warning(
+                "No test results parsed from /run_tests.sh output; scoring 0.0. First 200 "
+                "chars: %r",
+                (output or "")[:200],
+            )
+            return (0.0, output) if get_test_output else 0.0
+
+        def all_passed(test_names):
+            for test_name in test_names:
+                if test_name not in parse:
+                    # Check if test_name is substring of any key
+                    matching_key = next((k for k in parse.keys() if test_name in k), None)
+                    if matching_key is None:
+                        return False
+                    test_name = matching_key
+                if parse[test_name] != 'PASSED':
+                    return False
+            return True
+
+        reward = 1.0 if all_passed(fail2pass) and all_passed(pass2pass) else 0.0
+        # get_test_output used to be accepted and ignored here, so a swesmith instance
+        # returned a bare float where the caller unpacked a (reward, output) pair.
+        return (reward, output) if get_test_output else reward
 
 
     def _calculate_reward_swebench(self, get_test_output=False, timeout: int = 300) -> float:
         # gt_test_patch = self.commit.get_patch(test_file=True,non_test_file=False)
         # self.apply_patch(gt_test_patch)
-        out, _ = self.run(
+        out, error_msg = self.run(
             "/run_tests.sh", timeout=timeout
         )  # run the tests after applying the patch
+        self._require_test_verdict(out, error_msg)
         eval_status_map, found = self.get_logs_eval(self.test_spec, out)
+        if not found:
+            # found was assigned and never read, so a log with no recognisable test output
+            # scored a confident 0. It still scores 0 -- a patch that breaks collection
+            # earns that -- but it no longer does so silently.
+            self.logger.warning(
+                "No test output recognised in the log for %s; scoring 0.0",
+                self.test_spec.instance_id,
+            )
         eval_ref = {
             KEY_INSTANCE_ID: self.test_spec.instance_id,
             FAIL_TO_PASS: self.test_spec.FAIL_TO_PASS,
@@ -1024,13 +1208,15 @@ class DockerRuntime(ExecutionEnvironment):
             eval_status_map, eval_ref, eval_type=get_eval_type(self.test_spec)
         )
         success = get_resolution_status(report) == ResolvedStatus.FULL.value
-        if get_test_output:
-            return success, out
-        return int(success)
+        # float in both branches: this used to return bool with get_test_output and int
+        # without, so `reward is True` and `reward == 1` disagreed depending on the caller.
+        reward = 1.0 if success else 0.0
+        return (reward, out) if get_test_output else reward
 
     def _calculate_reward_r2e(self, get_test_output=False, timeout: int = 300) -> float:
         # calculate reward based for r2e-edit dockers
         output, error_code = self.run_tests(timeout=timeout)
+        self._require_test_verdict(output, error_code)
         # print(output)x
         parse = self.parse_logs(output)
         parse = decolor_dict_keys(parse)
@@ -1039,13 +1225,26 @@ class DockerRuntime(ExecutionEnvironment):
         except Exception as e:
             expected_json = self.read_file("expected_test_output.json")
 
-        expected: dict = json.loads(expected_json)
+        try:
+            expected: dict = json.loads(expected_json)
+        except (TypeError, ValueError) as e:
+            # The expected output is the grading key, not the agent's work. If it cannot be
+            # read the sample is ungradeable; scoring 0 here would blame the agent for a
+            # broken fixture -- and read_file returns an error string on failure rather than
+            # raising, which is how that used to arrive as a json.loads crash.
+            raise RewardUnavailable(
+                f"Could not parse the expected test output for this instance: {e!r}",
+                output=output,
+            ) from e
         expected = decolor_dict_keys(expected)
         parse = {k.split(" - ")[0]: parse[k] for k in sorted(parse.keys())}
         expected = {k.split(" - ")[0]: expected[k] for k in sorted(expected.keys())}
 
         # Compare
         if len(parse) != len(expected):
+            self.logger.warning(
+                "Parsed %d test results but expected %d; scoring 0.0", len(parse), len(expected)
+            )
             reward = 0.0
         else:
             # If ANY mismatch, reward = 0.0, else = 1.0
@@ -1066,6 +1265,11 @@ class DockerRuntime(ExecutionEnvironment):
         return reward
 
     def _calculate_reward(self, get_test_output=False, timeout: int = 300) -> float:
+        """Reward for the current state: 1.0 if the tests agree with the patch, else 0.0.
+
+        Raises RewardUnavailable when the tests produced no verdict at all, so a caller can
+        drop the sample rather than record a 0 it cannot justify.
+        """
         if self.swebench_verified:
             return self._calculate_reward_swebench(get_test_output=get_test_output, timeout=timeout)
         elif self.swesmith:

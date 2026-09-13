@@ -6,6 +6,7 @@ import random
 import traceback
 import subprocess
 from threading import Semaphore
+from typing import Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
@@ -16,7 +17,7 @@ from pydantic import BaseModel
 from r2e.paths import REPOS_DIR
 import r2egym.repo_analysis.issues as issues
 from r2egym.logging import setup_logging, Logger, INFO
-from r2egym.agenthub.runtime.docker import DockerRuntime
+from r2egym.agenthub.runtime.docker import DockerRuntime, RewardUnavailable
 from r2egym.commit_models.diff_classes import ParsedCommit
 from r2egym.repo_analysis.build_syn_issue import get_prompt
 from docker_bash_utils.docker_list_tags import fetch_docker_tags
@@ -249,7 +250,15 @@ def file_relevance_filter(
         runtime.apply_patch(modified_patch)
 
         # Run tests
-        success_after = runtime._calculate_reward()
+        try:
+            success_after = runtime._calculate_reward()
+        except RewardUnavailable as e:
+            # A reward of 0.0 here would be read as "tests failed, so this file matters".
+            # No verdict means no classification: skip the file and say why, rather than
+            # letting a timed-out container decide which files are relevant.
+            issue_logger.error(f"Cannot classify {file_path}, tests gave no verdict: {e}")
+            runtime.close()
+            continue
 
         if success_after == 0.0:
             # Tests failed; the excluded file is relevant
@@ -441,7 +450,11 @@ def validate_docker_and_get_row(arg):
 
 
 def pull_image_with_retries(
-    client: docker.DockerClient, image: str, retries: int = 3, delay: int = 5
+    client: docker.DockerClient,
+    image: str,
+    retries: int = 3,
+    delay: int = 5,
+    platform: Optional[str] = None,
 ):
     """
     Attempt to pull a Docker image with retries.
@@ -451,6 +464,9 @@ def pull_image_with_retries(
         image (str): Docker image name with tag.
         retries (int): Number of retry attempts.
         delay (int): Delay between retries in seconds.
+        platform (str): Docker platform to pull, e.g. "linux/arm64". These images are
+            single-platform manifests, so without this the daemon has no variant to
+            choose from and an amd64 image lands on an arm64 host silently.
 
     Returns:
         tuple: (image, success_flag, error_message)
@@ -467,7 +483,7 @@ def pull_image_with_retries(
         try:
             repo, tag = image.split(":") if ":" in image else (image, "latest")
             issue_logger.info(f"Attempting to pull image: {image} (Attempt {attempt})")
-            client.images.pull(repository=repo, tag=tag)
+            client.images.pull(repository=repo, tag=tag, platform=platform)
             issue_logger.info(f"Successfully pulled image: {image}")
             return (image, True, None)
         except docker.errors.APIError as e:
@@ -486,7 +502,7 @@ def pull_image_with_retries(
 
 
 def pre_pull_docker_images(
-    image_list, max_workers=40, retries=5, delay=5, pull_timeout=300
+    image_list, max_workers=40, retries=5, delay=5, pull_timeout=300, platform=None
 ):
     """
     Pre-pull Docker images using multithreading with retries and progress monitoring.
@@ -508,7 +524,9 @@ def pre_pull_docker_images(
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         future_to_image = {
-            executor.submit(pull_image_with_retries, client, img, retries, delay): img
+            executor.submit(
+                pull_image_with_retries, client, img, retries, delay, platform
+            ): img
             for img in image_list
         }
 
