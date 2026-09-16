@@ -129,7 +129,13 @@ class DockerRuntime(ExecutionEnvironment):
                 if self.swebench_verified
                 else self.ds["parsed_commit_content"]
             )
-            self.commit = ParsedCommit(**json.loads(self.commit_json))
+            self.commit = ParsedCommit(
+                **(
+                    json.loads(self.commit_json)
+                    if isinstance(self.commit_json, str)
+                    else self.commit_json
+                )
+            )
         self.docker_kwargs = docker_kwargs
         if logger is None:
             if self.backend == "docker":
