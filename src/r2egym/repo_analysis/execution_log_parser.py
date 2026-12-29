@@ -15,7 +15,9 @@ def parse_log_pytest(log: str | None) -> dict[str, str]:
     test_status_map = {}
     if "short test summary info" not in log:
         return test_status_map
-    log = log.split("short test summary info")[1]
+    # Use the LAST summary header: captured stdout of a failing test is printed
+    # before pytest's own summary and can contain a forged header.
+    log = log.split("short test summary info")[-1]
     log = log.strip()
     log = log.split("\n")
     for line in log:
